@@ -14,6 +14,7 @@ STATE_FILE = os.path.join(BASE_DIR, "garmin_state.json")
 TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
 PDF_FILE = os.path.join(BASE_DIR, "Training_Plan_Week1.pdf")
 HTML_FILE = os.path.join(BASE_DIR, "docs", "index.html")
+HISTORY_FILE = os.path.join(BASE_DIR, "docs", "history.json")
 
 if os.environ.get("GARMIN_STATE_B64"):
     with open(STATE_FILE, "wb") as f:
@@ -354,9 +355,17 @@ def build_garmin_workout_payload(run_data, workout_id=None):
 def fetch_live_fitness_and_telemetry(page, prefix, headers):
     telemetry = {
         "vo2_max": "N/A",
+        "vo2_max_num": None,
         "rhr": "N/A",
+        "rhr_num": None,
         "weekly_miles": "0.0 mi",
-        "weekly_runs": 0
+        "weekly_miles_num": 0.0,
+        "weekly_runs": 0,
+        "weekly_buckets": [],
+        "avg_4wk_miles": 0.0,
+        "load_status": "On Track",
+        "load_color": "#22c55e",
+        "recent_runs": []
     }
     hm_seconds = 7070
     source_label = "Default Baseline (1:57:50 HM)"
@@ -373,9 +382,12 @@ def fetch_live_fitness_and_telemetry(page, prefix, headers):
         {"prefix": prefix, "headers": headers}
     )
 
-    seven_days_ago = datetime.now() - timedelta(days=7)
+    now = datetime.now()
+    seven_days_ago = now - timedelta(days=7)
     weekly_meters = 0.0
     weekly_run_count = 0
+    bucket_meters = [0.0, 0.0, 0.0, 0.0]
+    recent_runs = []
 
     if act_res["status"] == 200:
         activities = json.loads(act_res["body"])
@@ -383,38 +395,85 @@ def fetch_live_fitness_and_telemetry(page, prefix, headers):
             dist_m = act.get("distance") or 0
             dur_s = act.get("duration") or 0
             start_local = act.get("startTimeLocal") or ""
+            avg_hr = act.get("averageHR")
+            act_dt = None
             if start_local:
                 try:
                     act_dt = datetime.strptime(start_local[:19], "%Y-%m-%d %H:%M:%S")
                     if act_dt >= seven_days_ago:
                         weekly_meters += dist_m
                         weekly_run_count += 1
+                    days_ago = (now - act_dt).days
+                    if 0 <= days_ago < 28:
+                        bucket_meters[days_ago // 7] += dist_m
                 except Exception:
                     pass
 
-            if not found_race:
-                name = (act.get("activityName") or "").lower()
-                event_type = (act.get("eventType", {}) or {}).get("typeKey", "")
-                is_race = (event_type == "race") or any(k in name for k in ["21k", "half", "10k", "5k", "race", "marathon", "lola"])
+            name_raw = act.get("activityName") or "Running"
+            name = name_raw.lower()
+            event_type = (act.get("eventType", {}) or {}).get("typeKey", "")
+            is_race = (event_type == "race") or any(k in name for k in ["21k", "half", "10k", "5k", "race", "marathon", "lola"])
 
+            if len(recent_runs) < 6 and dist_m > 200:
+                dist_mi = round(dist_m / 1609.34, 2)
+                if dur_s > 0:
+                    mpm = (dur_s / 60.0) / (dist_m / 1609.34)
+                    pm = int(mpm)
+                    ps = int(round((mpm - pm) * 60))
+                    if ps == 60:
+                        pm += 1
+                        ps = 0
+                    pace_str = f"{pm}:{ps:02d}/mi"
+                else:
+                    pace_str = "--"
+                recent_runs.append({
+                    "date": act_dt.strftime("%b %d") if act_dt else start_local[:10],
+                    "name": name_raw[:34],
+                    "miles": dist_mi,
+                    "pace": pace_str,
+                    "hr": f"{int(round(avg_hr))} bpm" if avg_hr else "--",
+                    "tag": "Race" if is_race else "Run"
+                })
+
+            if not found_race:
                 if 20800 <= dist_m <= 21500 and dur_s > 3600:
                     mins, secs = divmod(int(dur_s), 60)
                     hrs, mins = divmod(mins, 60)
                     hm_seconds = int(dur_s)
-                    source_label = f"Live Race ({act.get('activityName')}: {hrs}:{mins:02d}:{secs:02d})"
+                    source_label = f"Live Race ({name_raw}: {hrs}:{mins:02d}:{secs:02d})"
                     found_race = True
                 elif is_race and 4800 <= dist_m <= 10500 and dur_s > 900:
                     equiv_hm = int(dur_s * ((21097.5 / dist_m) ** 1.06))
                     mins, secs = divmod(equiv_hm, 60)
                     hrs, mins = divmod(mins, 60)
                     hm_seconds = equiv_hm
-                    source_label = f"Scaled Race ({act.get('activityName')} -> {hrs}:{mins:02d}:{secs:02d})"
+                    source_label = f"Scaled Race ({name_raw} -> {hrs}:{mins:02d}:{secs:02d})"
                     found_race = True
 
-    telemetry["weekly_miles"] = f"{round(weekly_meters / 1609.34, 1)} mi"
+    wk_mi = round(weekly_meters / 1609.34, 1)
+    telemetry["weekly_miles"] = f"{wk_mi} mi"
+    telemetry["weekly_miles_num"] = wk_mi
     telemetry["weekly_runs"] = weekly_run_count
+    telemetry["recent_runs"] = recent_runs
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    bucket_labels = ["3 wks ago", "2 wks ago", "Last wk", "This wk"]
+    telemetry["weekly_buckets"] = [
+        {"label": bucket_labels[3 - i], "miles": round(bucket_meters[i] / 1609.34, 1)}
+        for i in [3, 2, 1, 0]
+    ]
+    avg_4wk = round(sum(b["miles"] for b in telemetry["weekly_buckets"]) / 4.0, 1)
+    telemetry["avg_4wk_miles"] = avg_4wk
+    if wk_mi < 12.0:
+        telemetry["load_status"] = "Under-Volume"
+        telemetry["load_color"] = "#f59e0b"
+    elif avg_4wk > 0 and wk_mi > avg_4wk * 1.20:
+        telemetry["load_status"] = "High Ramp"
+        telemetry["load_color"] = "#ef4444"
+    else:
+        telemetry["load_status"] = "On Track"
+        telemetry["load_color"] = "#22c55e"
+
+    today_str = now.strftime("%Y-%m-%d")
     vo2_res = page.evaluate(
         """async ({prefix, headers, todayStr}) => {
             const reqHeaders = Object.assign({'Accept': 'application/json'}, headers);
@@ -434,9 +493,11 @@ def fetch_live_fitness_and_telemetry(page, prefix, headers):
             generic = vo2_data.get("generic") or {}
             vo2_val = generic.get("vo2MaxPreciseValue") or generic.get("vo2MaxValue")
             if vo2_val:
-                telemetry["vo2_max"] = f"{round(float(vo2_val), 1)}"
+                v_num = round(float(vo2_val), 1)
+                telemetry["vo2_max"] = f"{v_num}"
+                telemetry["vo2_max_num"] = v_num
                 if not found_race:
-                    hm_seconds = vo2max_to_hm_seconds(float(vo2_val))
+                    hm_seconds = vo2max_to_hm_seconds(v_num)
                     source_label = f"Watch VO2 Max ({telemetry['vo2_max']})"
         except Exception:
             pass
@@ -459,6 +520,7 @@ def fetch_live_fitness_and_telemetry(page, prefix, headers):
             rhr_val = rhr_data.get("restingHeartRate")
             if rhr_val:
                 telemetry["rhr"] = f"{rhr_val} bpm"
+                telemetry["rhr_num"] = int(rhr_val)
         except Exception:
             pass
 
@@ -625,14 +687,147 @@ def generate_pdf(training_plan, sync_stats=None):
     print(f"Upgraded Dashboard PDF generated successfully (Calibration: {meta.get('source')}).")
 
 def generate_web_dashboard(training_plan, sync_stats=None):
+    import html as html_lib
+
     os.makedirs(os.path.dirname(HTML_FILE), exist_ok=True)
     meta = training_plan.get("_meta", {})
     telemetry = meta.get("telemetry", {})
     sync_stats = sync_stats or {}
-    hm_sec = meta.get("hm_seconds", 7070)
-    hrs, rem = divmod(hm_sec, 3600)
-    mins, secs = divmod(rem, 60)
-    proj_hm = f"{hrs}:{mins:02d}:{secs:02d}"
+    hm_sec = int(meta.get("hm_seconds", 7070))
+    source_label = meta.get("source", "Baseline")
+
+    def fmt_hms(sec):
+        h, rem = divmod(int(sec), 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}"
+
+    def fmt_ms(sec):
+        m, s = divmod(int(round(sec)), 60)
+        return f"{m}:{s:02d}"
+
+    def paces_for_hm(sec):
+        base_km = (sec / 21.0975) / 60.0
+        return (
+            fmt_pace_both(round(base_km * 0.95, 2)),
+            fmt_pace_both(round(base_km * 1.12, 2)),
+            fmt_pace_both(round(base_km * 1.08, 2)),
+        )
+
+    proj_hm = fmt_hms(hm_sec)
+
+    history = []
+    if os.path.exists(HISTORY_FILE):
+        try:
+            history = json.load(open(HISTORY_FILE, "r", encoding="utf-8"))
+        except Exception:
+            history = []
+
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+    prev = next((h for h in reversed(history) if h.get("date") != today_iso), None)
+
+    snapshot = {
+        "date": today_iso,
+        "hm_seconds": hm_sec,
+        "vo2_max": telemetry.get("vo2_max_num"),
+        "rhr": telemetry.get("rhr_num"),
+        "weekly_miles": telemetry.get("weekly_miles_num", 0.0),
+        "source": source_label
+    }
+    if history and history[-1].get("date") == today_iso:
+        history[-1] = snapshot
+    else:
+        history.append(snapshot)
+    history = history[-26:]
+    with open(HISTORY_FILE, "w", encoding="utf-8") as hf:
+        json.dump(history, hf, indent=2)
+
+    def delta_badge(curr, old, unit="", invert=False):
+        if curr is None or old is None:
+            return ""
+        diff = round(curr - old, 1)
+        if diff == 0:
+            return '<span class="delta flat">0' + unit + ' vs prev</span>'
+        good = (diff < 0) if invert else (diff > 0)
+        cls = "up" if good else "down"
+        sign = "+" if diff > 0 else ""
+        val_str = f"{int(diff)}" if isinstance(curr, int) and isinstance(old, int) else f"{diff:.1f}"
+        return f'<span class="delta {cls}">{sign}{val_str}{unit} vs prev</span>'
+
+    hm_delta = ""
+    if prev and prev.get("hm_seconds") is not None:
+        d_sec = hm_sec - int(prev["hm_seconds"])
+        if d_sec != 0:
+            cls = "up" if d_sec < 0 else "down"
+            sign = "-" if d_sec < 0 else "+"
+            hm_delta = f'<span class="delta {cls}">{sign}{fmt_ms(abs(d_sec))} vs prev</span>'
+
+    vo2_delta = delta_badge(telemetry.get("vo2_max_num"), prev.get("vo2_max") if prev else None)
+    rhr_delta = delta_badge(telemetry.get("rhr_num"), prev.get("rhr") if prev else None, " bpm", invert=True)
+    mi_delta = delta_badge(telemetry.get("weekly_miles_num"), prev.get("weekly_miles") if prev else None, " mi")
+
+    buckets = telemetry.get("weekly_buckets") or [
+        {"label": "3 wks ago", "miles": 0.0},
+        {"label": "2 wks ago", "miles": 0.0},
+        {"label": "Last wk", "miles": 0.0},
+        {"label": "This wk", "miles": telemetry.get("weekly_miles_num", 0.0)},
+    ]
+    max_scale = max(24.0, max(b["miles"] for b in buckets) + 2.0)
+    target_pct = round((21.0 / max_scale) * 100, 1)
+    bars_html = ""
+    for b in buckets:
+        pct = min(100.0, round((b["miles"] / max_scale) * 100, 1))
+        color = "#22c55e" if b["miles"] >= 18.0 else ("#3b82f6" if b["miles"] >= 12.0 else "#f59e0b")
+        bars_html += f"""
+        <div class="bar-col">
+          <div class="bar-val">{b["miles"]} mi</div>
+          <div class="bar-track">
+            <div class="bar-fill" style="height:{pct}%; background:{color};"></div>
+          </div>
+          <div class="bar-lbl">{b["label"]}</div>
+        </div>"""
+
+    runs_rows = ""
+    for r in telemetry.get("recent_runs", []):
+        tag_cls = "tag-race" if r["tag"] == "Race" else "tag-run"
+        runs_rows += f"""
+        <tr>
+          <td>{html_lib.escape(r["date"])}</td>
+          <td>{html_lib.escape(r["name"])}</td>
+          <td>{r["miles"]} mi</td>
+          <td>{html_lib.escape(r["pace"])}</td>
+          <td>{html_lib.escape(r["hr"])}</td>
+          <td><span class="tag {tag_cls}">{r["tag"]}</span></td>
+        </tr>"""
+    if not runs_rows:
+        runs_rows = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">No recent runs logged in Garmin Connect.</td></tr>'
+
+    if source_label.startswith("Live Race"):
+        active_tier = 1
+    elif source_label.startswith("Scaled Race"):
+        active_tier = 2
+    elif source_label.startswith("Watch VO2 Max"):
+        active_tier = 3
+    else:
+        active_tier = 4
+
+    tiers = [
+        (1, "1. Live HM Race", "Exact finish time from a logged 21K"),
+        (2, "2. Scaled 5K / 10K", "Riegel-scaled race (x1.06 exponent)"),
+        (3, "3. Watch VO2 Max", "Auto-estimated from Forerunner 165"),
+        (4, "4. Baseline", "Default 1:57:50 half marathon anchor"),
+    ]
+    tiers_html = ""
+    for idx, t_name, t_desc in tiers:
+        active_cls = "tier active" if idx == active_tier else "tier"
+        tiers_html += f'<div class="{active_cls}"><div class="t-name">{t_name}</div><div class="t-desc">{t_desc}</div></div>'
+
+    curr_f, curr_b, curr_l = paces_for_hm(hm_sec)
+    vo2_bump_hm = max(4200, hm_sec - 172)
+    b1_f, b1_b, b1_l = paces_for_hm(vo2_bump_hm)
+    next_race_hm = 6900 if hm_sec > 7020 else max(4200, hm_sec - 300)
+    b2_f, b2_b, b2_l = paces_for_hm(next_race_hm)
+    req_10k = next_race_hm / ((21097.5 / 10000.0) ** 1.06)
+    req_5k = next_race_hm / ((21097.5 / 5000.0) ** 1.06)
 
     cards_html = ""
     for day, data in training_plan.items():
@@ -655,8 +850,8 @@ def generate_web_dashboard(training_plan, sync_stats=None):
                 </div>
                 <span class="dist" style="color:{accent};">{data.get("distance_label", "")}</span>
             </div>
-            <h3>{data["title"]}</h3>
-            <p>{data["description"]}</p>
+            <h3>{html_lib.escape(data["title"])}</h3>
+            <p>{html_lib.escape(data["description"])}</p>
             {pace_line}
         </div>
         """
@@ -668,18 +863,48 @@ def generate_web_dashboard(training_plan, sync_stats=None):
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Hybrid Sub-2:00 Dashboard</title>
 <style>
-  :root {{ --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; }}
+  :root {{ --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }}
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 16px; }}
-  .container {{ max-width: 820px; margin: 0 auto; }}
-  header {{ background: #111827; padding: 20px; border-radius: 12px; border: 1px solid #334155; margin-bottom: 16px; }}
+  .container {{ max-width: 860px; margin: 0 auto; }}
+  header {{ background: #111827; padding: 20px; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 16px; }}
   header h1 {{ margin: 0 0 6px; font-size: 1.35rem; }}
   header .sub {{ color: var(--muted); font-size: 0.85rem; }}
-  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 18px; }}
-  .kpi {{ background: var(--card); padding: 14px; border-radius: 10px; border: 1px solid #334155; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 18px; }}
+  .kpi {{ background: var(--card); padding: 14px; border-radius: 10px; border: 1px solid var(--border); }}
   .kpi .lbl {{ font-size: 0.7rem; font-weight: 700; color: #60a5fa; letter-spacing: 0.05em; }}
   .kpi .val {{ font-size: 1.25rem; font-weight: 700; margin: 4px 0; }}
   .kpi .det {{ font-size: 0.78rem; color: var(--muted); }}
-  .card {{ background: var(--card); padding: 16px; border-radius: 10px; margin-bottom: 12px; border: 1px solid #334155; }}
+  .delta {{ display: inline-block; margin-top: 4px; font-size: 0.72rem; font-weight: 600; padding: 2px 6px; border-radius: 4px; }}
+  .delta.up {{ background: rgba(34,197,94,0.16); color: #4ade80; }}
+  .delta.down {{ background: rgba(239,68,68,0.16); color: #f87171; }}
+  .delta.flat {{ background: rgba(148,163,184,0.16); color: #cbd5e1; }}
+  .panel {{ background: var(--card); padding: 16px; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 16px; }}
+  .panel-head {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
+  .panel h2 {{ margin: 0; font-size: 1.02rem; }}
+  .pill {{ font-size: 0.74rem; font-weight: 700; padding: 4px 9px; border-radius: 999px; color: #0f172a; }}
+  .chart-wrap {{ position: relative; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; align-items: end; padding-top: 10px; margin-bottom: 14px; }}
+  .target-line {{ position: absolute; left: 0; right: 0; border-top: 1px dashed #60a5fa; pointer-events: none; }}
+  .target-tag {{ position: absolute; right: 0; top: -16px; font-size: 0.68rem; color: #60a5fa; }}
+  .bar-col {{ display: flex; flex-direction: column; align-items: center; gap: 6px; }}
+  .bar-val {{ font-size: 0.78rem; font-weight: 600; color: #e2e8f0; }}
+  .bar-track {{ width: 100%; max-width: 72px; height: 110px; background: #0f172a; border-radius: 6px; display: flex; align-items: flex-end; overflow: hidden; border: 1px solid var(--border); }}
+  .bar-fill {{ width: 100%; border-radius: 4px 4px 0 0; }}
+  .bar-lbl {{ font-size: 0.75rem; color: var(--muted); }}
+  .table-scroll {{ overflow-x: auto; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
+  th, td {{ text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .tag {{ font-size: 0.68rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; }}
+  .tag-race {{ background: rgba(245,158,11,0.2); color: #fbbf24; }}
+  .tag-run {{ background: rgba(59,130,246,0.2); color: #60a5fa; }}
+  .tiers {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 12px; }}
+  .tier {{ background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 10px; opacity: 0.65; }}
+  .tier.active {{ border-color: #3b82f6; opacity: 1; box-shadow: 0 0 0 1px #3b82f6; }}
+  .t-name {{ font-size: 0.8rem; font-weight: 700; color: #f8fafc; margin-bottom: 3px; }}
+  .t-desc {{ font-size: 0.73rem; color: var(--muted); }}
+  .mults {{ font-size: 0.78rem; color: #cbd5e1; margin-bottom: 12px; padding: 8px 10px; background: #0f172a; border-radius: 8px; border: 1px solid var(--border); }}
+  .section-title {{ font-size: 0.9rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 10px; }}
+  .card {{ background: var(--card); padding: 16px; border-radius: 10px; margin-bottom: 12px; border: 1px solid var(--border); }}
   .card-top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }}
   .day {{ font-weight: 700; font-size: 0.95rem; margin-right: 8px; }}
   .badge {{ font-size: 0.68rem; font-weight: 700; padding: 3px 7px; border-radius: 4px; color: #fff; }}
@@ -695,22 +920,61 @@ def generate_web_dashboard(training_plan, sync_stats=None):
 <div class="container">
   <header>
     <h1>Hybrid Performance &amp; Sub-2:00 Dashboard</h1>
-    <div class="sub">Updated {datetime.now().strftime("%b %d, %Y at %I:%M %p")} &bull; {meta.get("source", "Baseline")}</div>
+    <div class="sub">Updated {datetime.now().strftime("%b %d, %Y at %I:%M %p")} &bull; {html_lib.escape(source_label)}</div>
   </header>
+
   <div class="kpis">
-    <div class="kpi"><div class="lbl">PROJECTED HM</div><div class="val">{proj_hm}</div><div class="det">Target: &lt; 2:00:00</div></div>
-    <div class="kpi"><div class="lbl">7D LOGGED / PLAN</div><div class="val">{telemetry.get("weekly_miles", "0.0 mi")} / 21 mi</div><div class="det">{telemetry.get("weekly_runs", 0)} runs logged (7d)</div></div>
-    <div class="kpi"><div class="lbl">WATCH VO2 MAX</div><div class="val">{telemetry.get("vo2_max", "N/A")}</div><div class="det">Forerunner 165</div></div>
-    <div class="kpi"><div class="lbl">RESTING HR</div><div class="val">{telemetry.get("rhr", "N/A")}</div><div class="det">+{sync_stats.get("scheduled", 0)} new / {sync_stats.get("skipped", 0)} active</div></div>
+    <div class="kpi"><div class="lbl">PROJECTED HM</div><div class="val">{proj_hm}</div><div class="det">Target: &lt; 2:00:00</div>{hm_delta}</div>
+    <div class="kpi"><div class="lbl">7D LOGGED / PLAN</div><div class="val">{telemetry.get("weekly_miles", "0.0 mi")} / 21 mi</div><div class="det">{telemetry.get("weekly_runs", 0)} runs &bull; 4wk avg {telemetry.get("avg_4wk_miles", 0.0)} mi</div>{mi_delta}</div>
+    <div class="kpi"><div class="lbl">WATCH VO2 MAX</div><div class="val">{telemetry.get("vo2_max", "N/A")}</div><div class="det">Forerunner 165</div>{vo2_delta}</div>
+    <div class="kpi"><div class="lbl">RESTING HR</div><div class="val">{telemetry.get("rhr", "N/A")}</div><div class="det">+{sync_stats.get("scheduled", 0)} new / {sync_stats.get("skipped", 0)} active</div>{rhr_delta}</div>
   </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Past Metrics &amp; 4-Week Volume</h2>
+      <span class="pill" style="background:{telemetry.get("load_color", "#22c55e")};">Load: {telemetry.get("load_status", "On Track")}</span>
+    </div>
+    <div class="chart-wrap">
+      <div class="target-line" style="bottom: calc(22px + {target_pct}% * 1.1);"><span class="target-tag">21.0 mi target</span></div>
+      {bars_html}
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Date</th><th>Activity</th><th>Dist</th><th>Avg Pace</th><th>Avg HR</th><th>Type</th></tr></thead>
+        <tbody>{runs_rows}</tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>How Your Adaptive Pipeline Updates</h2>
+      <span style="font-size:0.78rem;color:var(--muted);">Active Tier Highlighted</span>
+    </div>
+    <div class="tiers">{tiers_html}</div>
+    <div class="mults"><strong>Pace Multipliers from HM Pace:</strong> Fartlek <code>0.95x</code> &bull; Long Run <code>1.08x</code> &bull; Aerobic Base <code>1.12x</code> &bull; Recovery <code>1.22x</code></div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Milestone / Trigger</th><th>Proj HM</th><th>Fartlek Pace</th><th>Base Pace</th><th>Long Run Pace</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Current Active Plan</strong></td><td>{proj_hm}</td><td>{curr_f}</td><td>{curr_b}</td><td>{curr_l}</td></tr>
+          <tr><td><strong>+1.0 Watch VO2 Max</strong></td><td>{fmt_hms(vo2_bump_hm)}</td><td>{b1_f}</td><td>{b1_b}</td><td>{b1_l}</td></tr>
+          <tr><td><strong>Race Unlock ({fmt_ms(req_5k)} 5K / {fmt_ms(req_10k)} 10K)</strong></td><td>{fmt_hms(next_race_hm)}</td><td>{b2_f}</td><td>{b2_b}</td><td>{b2_l}</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section-title">Weekly Rolling Schedule</div>
   {cards_html}
-  <footer>Auto-synced every Sunday 8:00 PM AST via GitHub Actions</footer>
+  <footer>Auto-synced every Sunday 8:00 PM AST via GitHub Actions &bull; History snapshots logged in docs/history.json</footer>
 </div>
 </body>
 </html>"""
     with open(HTML_FILE, "w", encoding="utf-8") as f:
         f.write(html)
-    print("Web dashboard generated at docs/index.html")
+    print("Web dashboard + analytics generated at docs/index.html")
 
 def run_pipeline():
     if not os.path.exists(STATE_FILE):
