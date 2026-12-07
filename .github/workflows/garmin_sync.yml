@@ -48,6 +48,9 @@ jobs:
         with:
           path: docs
 
+      - name: Wait for Pages Artifact
+        run: sleep 5
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
