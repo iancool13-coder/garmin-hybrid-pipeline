@@ -27,11 +27,15 @@ print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] >>> STARTING ADAPTIVE H
 
 creds = None
 if os.path.exists(TOKEN_FILE):
-    creds = Credentials.from_authorized_user_file(TOKEN_FILE)
-    if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        with open(TOKEN_FILE, "w") as f:
-            f.write(creds.to_json())
+    try:
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE)
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            with open(TOKEN_FILE, "w") as f:
+                f.write(creds.to_json())
+    except Exception as e:
+        print(f"WARNING: Google Drive token refresh failed ({e}). Continuing with Garmin sync only.")
+        creds = None
 
 def min_km_to_ms(min_per_km):
     return round(1000.0 / (min_per_km * 60.0), 4)
@@ -838,7 +842,7 @@ def run_pipeline():
 
             scheduled_count = 0
             skipped_count = 0
-            for offset in range(1, 22):
+            for offset in range(0, 22):
                 target_date = today + timedelta(days=offset)
                 wkday = target_date.weekday()
                 if wkday in workout_ids and workout_ids[wkday]:
